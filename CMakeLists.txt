@@ -47,6 +47,7 @@ add_library(engine_core STATIC
     src/core/execution_layer.cpp
     src/util/logger.cpp
     src/util/allocator.cpp
+    src/exec/exec_algo.cpp
 )
 
 target_include_directories(engine_core PUBLIC include)
@@ -165,6 +166,20 @@ add_test(NAME ReplayDeterminism
                  -DREPLAY_BIN=$<TARGET_FILE:replay_trace>
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/run_replay_determinism.cmake)
+
+# ── Execution algorithms (TWAP / VWAP / POV) ─────────────────────────────────
+add_executable(test_exec_schedule tests/test_exec_schedule.cpp)
+target_link_libraries(test_exec_schedule PRIVATE engine_core)
+add_test(NAME ExecSchedule COMMAND test_exec_schedule)
+
+add_executable(test_exec_algo tests/test_exec_algo.cpp)
+target_link_libraries(test_exec_algo PRIVATE engine_core)
+add_test(NAME ExecAlgo COMMAND test_exec_algo)
+set_tests_properties(ExecAlgo PROPERTIES TIMEOUT 120)
+
+add_executable(exec_algo_demo examples/exec_algo_demo.cpp)
+target_link_libraries(exec_algo_demo PRIVATE engine_core)
+add_test(NAME ExecAlgoDemo COMMAND exec_algo_demo)
 
 add_executable(test_histogram tests/test_histogram.cpp)
 target_link_libraries(test_histogram PRIVATE engine_core)

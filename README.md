@@ -20,6 +20,11 @@ prefaults itself; `bench_depth` counts 0 faults while matching).
   sequential order ids. One cancel took 3.5 ms with 8,000 live orders. Now
   cancel is ~55 ns, flat to 60,000 live orders, and a structural test pins it.
 - **18 bugs found and documented below,** each with how it was caught.
+- **Execution algorithms:** TWAP, VWAP and POV parent-order execution on top
+  of the book: passive pegging at the near touch, IOC catch-up when behind
+  schedule, a hard limit price, and arrival-price / interval-VWAP TCA. Every
+  fill is re-checked by an independent sink over 60 seeded runs. See
+  [Execution algorithms](#execution-algorithms-twap--vwap--pov).
 
 This is a single-symbol book plus the plumbing around it. What it deliberately
 does not do is listed in [LIMITATIONS.md](LIMITATIONS.md).
@@ -417,6 +422,99 @@ Expected probe length: **1.5 at 50% load**.
 
 ---
 
+## Execution algorithms (TWAP / VWAP / POV)
+
+`include/exec/` is a client of `OrderBook`, not part of the matching path. It
+takes a parent order ("buy 20,000 over 60 s, no higher than 100.15") and works
+it as child orders in the same book everyone else trades in.
+
+**Schedule** (`exec/schedule.hpp`) is pure arithmetic. At time *t* it gives
+`due(t)`, what should already be filled (everything before the current
+bucket), and `target(t)`, what the algo is working toward by the end of the
+current bucket.
+
+| Algo | Buckets | Target |
+|---|---|---|
+| TWAP | N equal slices | `Q × (k+1) / N` after bucket k |
+| VWAP | one per profile entry | `Q ×` cumulative share of an expected volume profile (normalised) |
+| POV | none | `rate / (1 − rate) ×` other participants' volume, so own / total = rate |
+
+Cumulative targets are computed from the cumulative fraction, never by adding
+rounded slices, so 1,000 over 3 buckets ends at 1,000, not 999.
+
+**Tactics** (`exec/exec_algo.hpp`):
+
+- **Passive.** The part of the current bucket not yet done rests as one limit
+  child at the near touch, capped at the limit. If someone steps ahead, it is
+  cancelled and reposted. If the bucket's target grows, it is resized with
+  `modify_order`, which loses time priority on an increase, as on a real venue.
+- **Catch-up.** Anything below `due(t)` is crossed with an IOC at the far touch
+  (one level of impact), unless the far touch is through the limit.
+- **POV** is aggressive-only: it crosses whatever its participation target says
+  it is behind.
+- **Close.** At the end of the window the remainder is swept up to the limit
+  (or by a market order if there is none), the child is cancelled, and what the
+  limit prevented is reported as `unfilled_qty`, not hidden.
+
+**TCA** (`ExecReport`): average fill vs arrival mid and vs the interval VWAP of
+all trades in the window (both in bps, + = cost), realised participation, and
+passive vs aggressive quantity, children, cancels and resizes.
+
+### Verification
+
+`tests/test_exec_algo.cpp` runs the algos against `exec/market_sim.hpp`, a
+deterministic synthetic flow (makers around a random-walk mid, collared IOC
+takers, optional trend). It does **not** trust the algo's own counters: the
+book's callback goes through a separate sink that attributes fills by order-id
+range and re-checks, on every fill and step:
+
+- own quantity never exceeds the parent (no overfill);
+- no own fill is worse than the limit;
+- no child id fills more than `max_child_qty`;
+- the sink's own-fill total equals the algo's;
+- the algo is never ahead of `target(t)`, and TWAP/VWAP have met `due(t)` by
+  every bucket's midpoint;
+- nothing of ours is left resting in the book at the end.
+
+These hold over 60 runs (10 seeds × 3 algos × 2 sides, with up, down and flat
+trends, with and without limits). POV at 10% realises 9–11% participation. A
+limit-priced buy in a rally stops buying and reports the rest unfilled.
+`tests/test_exec_schedule.cpp` checks the schedule arithmetic to the share,
+including exact bucket boundaries over a 6.5-hour session in nanoseconds.
+
+`./build/exec_algo_demo [seed] [trend]` prints a TCA table. Default run
+(seed 42, mild uptrend):
+
+```
+algo               filled   unfill  passive     aggr   kids   arrival    avg px    vs arr   vs VWAP   part%
+TWAP x12            20000        0    20000        0     24  100.0000  100.1378   13.78bp    1.31bp   0.95%
+VWAP U-shape        20000        0    20000        0     39  100.0000  100.1649   16.49bp    4.44bp   0.96%
+POV 10%             20000        0        0    20000    710  100.0000  100.0257    2.57bp    0.83bp  10.00%
+TWAP lim 100.15     13333     6667    13333        0     19  100.0000  100.0268    2.68bp  -12.70bp   0.58%
+```
+
+These are synthetic-market numbers. They show the mechanics and the TCA
+arithmetic working; they say nothing about execution quality on a real venue.
+
+### Bugs found while building it
+
+1. **VWAP lost a share to floating-point rounding.** `floor(1000 × 0.3)` is
+   299, because 0.3 is 0.29999999999999998 in binary. Caught by the exact
+   schedule test; cumulative targets now round to nearest, which stays monotone.
+2. **A limit-priced TWAP sent 15,019 child orders for one parent.** When the
+   algo was behind schedule it pulled its resting child to cross, even when the
+   far touch was through the limit and no IOC could be sent, then reposted the
+   same child next step, every step. Seen in the demo's child count. The child
+   is now only pulled when crossing is actually allowed.
+3. **The simulator let a limit order "complete" in a rally it should have sat
+   out.** Simulated takers were bare market orders. Once stale quotes were
+   cancelled during a trend, a 400-lot swept dollars deep through the thin book
+   and filled the resting limit far from the market. No invariant broke (every
+   fill was within the limit), which is why it looked fine. Takers are now
+   IOCs collared a few ticks past the mid, as real venues collar market orders.
+
+---
+
 ## Project Layout
 
 ```
@@ -437,6 +535,10 @@ lob-engine/
 │   │   └── replay.hpp               # Binary trace writer/replayer — also
 │   │                                 # the mechanism examples/recovery_demo.cpp
 │   │                                 # uses for crash recovery
+│   ├── exec/
+│   │   ├── schedule.hpp        # TWAP / VWAP / POV due/target arithmetic
+│   │   ├── exec_algo.hpp       # Parent-order execution + TCA report
+│   │   └── market_sim.hpp      # Deterministic synthetic flow for tests/demo
 │   └── util/
 │       ├── allocator.hpp       # mmap pool allocator (mlock'd slab)
 │       ├── histogram.hpp       # Lock-free latency histogram
@@ -448,6 +550,8 @@ lob-engine/
 │   ├── feed_to_execution_demo.cpp   # Real end-to-end pipeline: raw wire
 │   │                                 # bytes -> MarketDataIngestion ->
 │   │                                 # MatchingEngine -> ExecutionReport
+│   ├── exec_algo_demo.cpp           # TWAP vs VWAP vs POV TCA table on one
+│   │                                 # simulated market
 │   └── recovery_demo.cpp            # Crash recovery via TraceWriter/
 │                                     # OrderFlowReplay: reconstructs exact
 │                                     # pre-crash book state
@@ -528,10 +632,13 @@ ctest --test-dir build --output-on-failure
 | `test_market_data` | 37 | Wire decode correctness, gap detection, and the heap-overflow regression — `MarketDataIngestion` had no dedicated tests before |
 | `feed_to_execution_demo` | 20 | Wire bytes → feed handler → matching engine → execution report, end to end |
 | `recovery_demo` | 14 | WAL-replay reconstructs exact pre-crash book state |
+| `test_exec_schedule` | 39 | TWAP/VWAP/POV targets exact to the share, monotone, boundary-exact over a session in ns, invalid params |
+| `test_exec_algo` | 118 | Completion, schedule adherence, POV participation, limit price in a rally/selloff, max child size, determinism, 60-run invariant sweep — all re-checked by an independent fill sink |
+| `exec_algo_demo` | pass/fail | TCA table; fails on any overfill or limit violation |
 | `soak_test` (smoke) | pass/fail | 15s sustained-load correctness + memory-growth check; see `BENCHMARK_RESULTS.md` for a real 75s run |
 | `test_conservation` | 1M events × 5 seeds (+10M in a dedicated CI job) | Model-based differential fuzzer — see Correctness above |
 | `replay_trace` (`ReplayDeterminism`) | 500K-event trace | Record → replay in a fresh process → fills byte-identical |
-| **Total (unit/property)** | **313** | **0 failures — verified under Release, ASan+UBSan, and TSan** |
+| **Total (unit/property)** | **470** | **0 failures — verified under Release, ASan+UBSan, and TSan** |
 
 ---
 

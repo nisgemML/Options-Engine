@@ -129,3 +129,14 @@ Scope is deliberate. Listed here so nobody has to discover it.
   what was actually attempted and what it would take to get real numbers
   (any bare-metal Linux host, or a VM configured to pass through the
   host's PMU).
+- **Execution algorithms are a simulation, not a trading system.**
+  `include/exec/` works parent orders as child orders directly in an
+  in-process `OrderBook`. There is no order gateway, no FIX session, no
+  venue acknowledgements or latency between sending and resting, and no
+  real market data: tests and the demo run against `exec/market_sim.hpp`,
+  a deterministic synthetic flow, so the TCA numbers show the mechanics,
+  not execution quality. Tactics are deliberately simple: one passive child
+  pegged to the near touch, IOC catch-up at the far touch only (one level of
+  impact), no hidden/iceberg orders, no anti-gaming randomisation of child
+  size or timing, no venue routing, and POV never rests. The VWAP volume
+  profile is supplied by the caller, not estimated from history.
